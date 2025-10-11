@@ -1,0 +1,165 @@
+import tensorflow as tf
+from tensorflow.keras.preprocessing.image import ImageDataGenerator
+from tensorflow.keras.applications import VGG16
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Conv2D, MaxPooling2D, Flatten, Dense, Dropout, GlobalAveragePooling2D
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.callbacks import ModelCheckpoint, EarlyStopping
+import numpy as np
+import os
+
+DATASET_PATH = 'fish_dataset' 
+IMG_SIZE = (224, 224)
+BATCH_SIZE = 32
+NUM_EPOCHS = 20 # Can be adjusted
+CHANNELS = 3
+NUM_CLASSES = None # Will be determined after data loading
+
+# --- 1. Data Preprocessing and Augmentation ---
+print("--- 1. Data Preprocessing and Augmentation ---")
+
+# Data Augmentation for Training
+train_datagen = ImageDataGenerator(
+    rescale=1./255,             # Rescale to [0, 1]
+    rotation_range=30,          # Apply rotation
+    width_shift_range=0.2,
+    height_shift_range=0.2,
+    shear_range=0.2,
+    zoom_range=0.2,             # Apply zoom
+    horizontal_flip=True,       # Apply flipping
+    fill_mode='nearest'
+)
+# Only Rescaling for Test/Validation data
+test_datagen = ImageDataGenerator(rescale=1./255)
+
+train_generator = train_datagen.flow_from_directory(
+    os.path.join(DATASET_PATH, 'train'),
+    target_size=IMG_SIZE,
+    batch_size=BATCH_SIZE,
+    class_mode='categorical'
+)
+
+test_generator = test_datagen.flow_from_directory(
+    os.path.join(DATASET_PATH, 'test'),
+    target_size=IMG_SIZE,
+    batch_size=BATCH_SIZE,
+    class_mode='categorical',
+    shuffle=False # Crucial for accurate evaluation metrics later
+)
+
+NUM_CLASSES = train_generator.num_classes
+print(f"Detected {NUM_CLASSES} classes.")
+
+# Callbacks
+callbacks = [
+    EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True),
+    ModelCheckpoint('best_model_checkpoint.h5', save_best_only=True, monitor='val_accuracy', mode='max')
+]
+# --- 2. Model Training: Custom CNN from Scratch ---
+print("\n--- 2. Training Custom CNN Model ---")
+
+def build_custom_cnn(input_shape, num_classes):
+    """Defines a simple CNN architecture."""
+    model = Sequential([
+        Conv2D(32, (3, 3), activation='relu', input_shape=input_shape),
+        MaxPooling2D((2, 2)),
+        Conv2D(64, (3, 3), activation='relu'),
+        MaxPooling2D((2, 2)),
+        Conv2D(128, (3, 3), activation='relu'),
+        MaxPooling2D((2, 2)),
+        Flatten(),
+        Dense(512, activation='relu'),
+        Dropout(0.5),
+        Dense(num_classes, activation='softmax')
+    ])
+    model.compile(optimizer=Adam(learning_rate=0.001),
+                  loss='categorical_crossentropy',
+                  metrics=['accuracy'])
+    return model
+
+custom_cnn_model = build_custom_cnn(IMG_SIZE + (CHANNELS,), NUM_CLASSES)
+# custom_cnn_model.summary()
+
+history_custom = custom_cnn_model.fit(
+    train_generator,
+    steps_per_epoch=train_generator.samples // BATCH_SIZE,
+    epochs=NUM_EPOCHS,
+    validation_data=test_generator,
+    validation_steps=test_generator.samples // BATCH_SIZE,
+    callbacks=callbacks
+)
+
+# Save the Custom CNN Model (though the best overall will be saved later)
+custom_cnn_model.save('custom_cnn_model.h5')
+
+# --- 3. Model Training: Transfer Learning (VGG16 Example) ---
+print("\n--- 3. Training VGG16 Transfer Learning Model ---")
+
+def build_transfer_learning_model(base_model, num_classes):
+    """Defines a model using a pre-trained base and a custom head."""
+    # Freeze the convolutional layers
+    base_model.trainable = False
+
+    model = Sequential([
+        base_model,
+        GlobalAveragePooling2D(), # Use GlobalAveragePooling for VGG16 instead of Flatten
+        Dense(256, activation='relu'),
+        Dropout(0.5),
+        Dense(num_classes, activation='softmax')
+    ])
+
+    model.compile(optimizer=Adam(learning_rate=0.001),
+                  loss='categorical_crossentropy',
+                  metrics=['accuracy'])
+    return model
+
+# Load VGG16 with pre-trained ImageNet weights, excluding the top (fully-connected) layer
+vgg16_base = VGG16(weights='imagenet', include_top=False, input_shape=IMG_SIZE + (CHANNELS,))
+
+vgg16_tl_model = build_transfer_learning_model(vgg16_base, NUM_CLASSES)
+# vgg16_tl_model.summary()
+
+# Train the VGG16 TL model (Phase 1: Feature Extraction)
+print("--- Phase 1: Feature Extraction (Training only the top layers) ---")
+history_vgg16 = vgg16_tl_model.fit(
+    train_generator,
+    steps_per_epoch=train_generator.samples // BATCH_SIZE,
+    epochs=10, # Fewer epochs for initial phase
+    validation_data=test_generator,
+    validation_steps=test_generator.samples // BATCH_SIZE,
+    callbacks=[EarlyStopping(monitor='val_loss', patience=3, restore_best_weights=True)]
+)
+
+# Fine-Tuning (Unfreeze some layers)
+print("\n--- Phase 2: Fine-Tuning (Unfreezing later layers) ---")
+vgg16_base.trainable = True
+
+# Freeze all layers up to a certain point (e.g., the last few convolutional blocks)
+for layer in vgg16_base.layers[:-4]:
+    layer.trainable = False
+
+# Recompile the model with a lower learning rate for fine-tuning
+vgg16_tl_model.compile(optimizer=Adam(learning_rate=1e-5), # Very small LR
+                      loss='categorical_crossentropy',
+                      metrics=['accuracy'])
+
+history_vgg16_ft = vgg16_tl_model.fit(
+    train_generator,
+    steps_per_epoch=train_generator.samples // BATCH_SIZE,
+    epochs=NUM_EPOCHS, # Continue training for more epochs
+    validation_data=test_generator,
+    validation_steps=test_generator.samples // BATCH_SIZE,
+    callbacks=callbacks
+)
+
+# --- 4. Model Saving (Placeholder - assumes VGG16 was the best) ---
+# In a real project, you would compare final val_accuracy metrics and save the best one.
+# For demonstration, we save the VGG16 model as the final deliverable.
+BEST_MODEL_NAME = 'best_fish_classifier_vgg16.h5'
+vgg16_tl_model.save(BEST_MODEL_NAME)
+print(f"\nSaved the best model (VGG16 Fine-tuned) as {BEST_MODEL_NAME}")
+
+# Also save the class names for the Streamlit app
+class_names = list(train_generator.class_indices.keys())
+np.save('class_names.npy', class_names)
+print("Saved class names for deployment.") 
